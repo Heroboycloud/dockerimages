@@ -1,1 +1,1 @@
-parrotsec/metasploit
+ruby:3-alpine
