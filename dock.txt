@@ -1,1 +1,1 @@
-docker.gitea.com/gitea:28.4.0-rootless
+gitea/runner:nightly
