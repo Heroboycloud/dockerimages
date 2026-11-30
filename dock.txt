@@ -1,1 +1,1 @@
-ubuntu/ruby:3.3-26.10_edge
+ruby:3.4.13-alpine3.24
