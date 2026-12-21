@@ -1,1 +1,1 @@
-node:24-alpine
+ruby:4.0-alpine
