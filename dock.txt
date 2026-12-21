@@ -1,1 +1,1 @@
-ruby:3-alpine
+node:26-alpine
