@@ -23,69 +23,85 @@ jobs:
             echo "::error::dock.txt not found in repository root."
             exit 1
           fi
-          
-          # Remove carriage returns, trim whitespace, ignore blank lines and comments
-          IMAGES=$(sed 's/\r$//' dock.txt | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^#' | grep -v '^$')
-          
+
+          IMAGES=$(sed 's/\r$//' dock.txt \
+            | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' \
+            | grep -v '^#' \
+            | grep -v '^$')
+
           if [ -z "$IMAGES" ]; then
             echo "::error::dock.txt contains no valid image names."
             exit 1
           fi
-          
+
           echo "Images to pull:"
           echo "$IMAGES"
-          
-          # Save to output for next steps (multiline safe)
+
           {
             echo "images<<EOF"
             echo "$IMAGES"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Pull Docker images (amd64) and save as tar
+      - name: Free disk space
+        run: |
+          # Runners have limited disk; docker save needs room for all layers
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo docker system prune -af || true
+          df -h
+
+      - name: Pull Docker images (linux/amd64) and save as tar
         id: save
         run: |
+          set -euo pipefail
           mkdir -p /tmp/docker-tars
           COUNT=0
-          
+
           while IFS= read -r IMAGE; do
-            # Skip empty lines (safety)
             [ -z "$IMAGE" ] && continue
-            
-            # Sanitize filename: replace / : @ with _
+
             FILENAME=$(echo "$IMAGE" | sed 's|[/:@]|_|g')
             TAR_PATH="/tmp/docker-tars/${FILENAME}.tar"
-            
+
             echo "::group::Processing $IMAGE"
-            
-            # Pull explicitly for linux/amd64 so it works in WSL on x86_64
+
+            # 1. Pull explicitly for linux/amd64
             docker pull --platform linux/amd64 "$IMAGE"
-            if [ $? -ne 0 ]; then
-              echo "::error::Failed to pull $IMAGE (linux/amd64)"
+
+            # 2. Resolve the *platform-specific* image digest.
+            #    This is the critical step: it gives us a single-arch image ID,
+            #    not a manifest-list digest, so `docker save` writes real layers.
+            LOCAL_ID=$(docker image inspect "$IMAGE" --format '{{.Id}}')
+            echo "Local image ID: $LOCAL_ID"
+
+            # 3. Save by local image ID — guarantees a single-platform tar
+            #    with all layer blobs included.
+            docker save -o "$TAR_PATH" "$LOCAL_ID"
+
+            # 4. Verify the tar is readable and non-empty before moving on
+            if ! tar -tf "$TAR_PATH" >/dev/null 2>&1; then
+              echo "::error::Generated tar for $IMAGE is corrupt: $TAR_PATH"
               exit 1
             fi
-            
-            # Save the amd64 image
-            docker save -o "$TAR_PATH" "$IMAGE"
-            if [ $? -ne 0 ]; then
-              echo "::error::Failed to save $IMAGE to tar"
+            if ! tar -tf "$TAR_PATH" | grep -q 'manifest.json'; then
+              echo "::error::Tar for $IMAGE missing manifest.json: $TAR_PATH"
               exit 1
             fi
-            echo "Saved to $TAR_PATH"
+
+            SIZE=$(stat -c%s "$TAR_PATH")
+            echo "Saved $TAR_PATH ($SIZE bytes)"
             echo "::endgroup::"
-            
+
             COUNT=$((COUNT + 1))
           done <<< "${{ steps.read.outputs.images }}"
-          
+
           echo "count=$COUNT" >> "$GITHUB_OUTPUT"
-          
-          # List generated files for verification
           ls -lh /tmp/docker-tars/
 
       - name: Generate release tag
         id: tag
         run: |
-          # Tag format: docker-images-YYYYMMDD-HHMMSS-<shortsha>
           TIMESTAMP=$(date -u +'%Y%m%d-%H%M%S')
           SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
           TAG="docker-images-${TIMESTAMP}-${SHORT_SHA}"
@@ -96,26 +112,27 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           TAG="${{ steps.tag.outputs.tag }}"
-          
-          # Create release (non-draft, public by default on public repos)
+
           gh release create "$TAG" \
             --title "Docker Images ${TAG}" \
             --notes "Docker images pulled from \`dock.txt\` on $(date -u) (platform: linux/amd64)" \
             --repo "${{ github.repository }}"
-          
-          # Upload all tar files
-          gh release upload "$TAG" /tmp/docker-tars/*.tar \
-            --repo "${{ github.repository }}"
-          
-          # Get release URL
+
+          # Upload each tar individually and fail loudly if any upload fails
+          for f in /tmp/docker-tars/*.tar; do
+            echo "Uploading $f"
+            gh release upload "$TAG" "$f" --repo "${{ github.repository }}"
+          done
+
           RELEASE_URL=$(gh release view "$TAG" --repo "${{ github.repository }}" --json url --jq .url)
           echo "url=$RELEASE_URL" >> "$GITHUB_OUTPUT"
 
       - name: Send ntfy notification
         if: success()
         run: |
-          curl -X POST \
+          curl -fsS -X POST \
             -H "Title: Docker Images Released" \
             -H "Tags: package" \
             -H "Priority: default" \
