@@ -1,1 +1,1 @@
-assaflavie/runlike
+ghcr.io/red5d/docker-autocompose
