@@ -1,1 +1,1 @@
-node:22-alpine
+assaflavie/runlike
